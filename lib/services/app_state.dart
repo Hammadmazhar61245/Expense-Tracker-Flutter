@@ -8,10 +8,10 @@ import 'auth_service.dart';
 import 'notification_service.dart';
 
 /// Central application state using Flutter's built-in `ChangeNotifier`.
-/// Keeps expenses, budget settings, reminder preferences, and user session
-/// synchronized across all 10 screens.
+/// Strictly isolates expenses, budget settings, and reminder preferences
+/// per authenticated user (`AppUser.uid`).
 class AppState extends ChangeNotifier {
-  static const _prefSeeded = 'db_seeded_v1';
+  static const _prefSeededPrefix = 'db_seeded_v2';
   static const _prefBudget = 'budget_monthly';
   static const _prefAlertThreshold = 'budget_alert_threshold';
   static const _prefWarnOver = 'budget_warn_over';
@@ -21,6 +21,10 @@ class AppState extends ChangeNotifier {
   static const _prefReminderMinute = 'reminder_minute';
   static const _prefBudgetAlertEnabled = 'reminder_budget_alert';
   static const _prefDarkMode = 'ui_dark_mode';
+
+  final bool skipNotificationsForTesting;
+
+  AppState({this.skipNotificationsForTesting = false});
 
   AppUser? _currentUser;
   List<Expense> _expenses = [];
@@ -37,41 +41,73 @@ class AppState extends ChangeNotifier {
   bool get isInitialized => _isInitialized;
   bool get isLoggedIn => _currentUser != null;
 
-  /// Initialize database, seed sample expenses on first launch, and load saved
-  /// settings + auth session.
+  String _userKey(String baseKey, String uid) => '${baseKey}_$uid';
+
+  /// Initialize theme, restore any active user session, and load ONLY that
+  /// user's expenses and settings.
   Future<void> initialize() async {
     final prefs = await SharedPreferences.getInstance();
-
-    // Seed sample PKR expenses once on first launch so Home & Summary charts
-    // look rich immediately for demos.
-    final alreadySeeded = prefs.getBool(_prefSeeded) ?? false;
-    if (!alreadySeeded) {
-      await DatabaseHelper.instance.seedSampleExpenses();
-      await prefs.setBool(_prefSeeded, true);
-    }
-
-    _budget = BudgetSettings(
-      monthlyBudget: prefs.getDouble(_prefBudget) ?? 30000,
-      alertThresholdPercent: prefs.getInt(_prefAlertThreshold) ?? 80,
-      warnOverLimit: prefs.getBool(_prefWarnOver) ?? true,
-      showProgressOnHome: prefs.getBool(_prefShowProgress) ?? true,
-    );
-
-    _reminders = ReminderSettings(
-      dailyReminderEnabled: prefs.getBool(_prefDailyEnabled) ?? true,
-      reminderHour: prefs.getInt(_prefReminderHour) ?? 20,
-      reminderMinute: prefs.getInt(_prefReminderMinute) ?? 0,
-      budgetAlertEnabled: prefs.getBool(_prefBudgetAlertEnabled) ?? true,
-    );
-
     _isDarkMode = prefs.getBool(_prefDarkMode) ?? true;
 
     _currentUser = await AuthService.instance.getCurrentUser();
-    _expenses = await DatabaseHelper.instance.getAllExpenses();
-    await NotificationService.instance.init();
+    if (_currentUser != null) {
+      await _loadUserSessionData(_currentUser!, prefs: prefs);
+    } else {
+      _expenses = [];
+      _budget = const BudgetSettings();
+      _reminders = const ReminderSettings();
+    }
+
+    if (!skipNotificationsForTesting) {
+      await NotificationService.instance.init();
+    }
 
     _isInitialized = true;
     notifyListeners();
+  }
+
+  /// Loads per-user budget, reminders, and SQLite expenses for `user.uid`.
+  /// Only auto-seeds sample demo expenses for the built-in `you@email.com`
+  /// demo account; newly registered accounts start cleanly with zero expenses.
+  Future<void> _loadUserSessionData(
+    AppUser user, {
+    SharedPreferences? prefs,
+  }) async {
+    final store = prefs ?? await SharedPreferences.getInstance();
+    final uid = user.uid;
+
+    _budget = BudgetSettings(
+      monthlyBudget: store.getDouble(_userKey(_prefBudget, uid)) ?? 30000,
+      alertThresholdPercent:
+          store.getInt(_userKey(_prefAlertThreshold, uid)) ?? 80,
+      warnOverLimit: store.getBool(_userKey(_prefWarnOver, uid)) ?? true,
+      showProgressOnHome:
+          store.getBool(_userKey(_prefShowProgress, uid)) ?? true,
+    );
+
+    _reminders = ReminderSettings(
+      dailyReminderEnabled:
+          store.getBool(_userKey(_prefDailyEnabled, uid)) ?? true,
+      reminderHour: store.getInt(_userKey(_prefReminderHour, uid)) ?? 20,
+      reminderMinute: store.getInt(_userKey(_prefReminderMinute, uid)) ?? 0,
+      budgetAlertEnabled:
+          store.getBool(_userKey(_prefBudgetAlertEnabled, uid)) ?? true,
+    );
+
+    var userExpenses = await DatabaseHelper.instance.getExpensesForUser(uid);
+
+    // Seed sample PKR expenses automatically only once for the demo account.
+    if (user.email == AuthService.demoEmail && userExpenses.isEmpty) {
+      final seededKey = _userKey(_prefSeededPrefix, uid);
+      final alreadySeeded = store.getBool(seededKey) ?? false;
+      if (!alreadySeeded) {
+        await DatabaseHelper.instance.seedSampleExpenses(userId: uid);
+        await store.setBool(seededKey, true);
+        userExpenses = await DatabaseHelper.instance.getExpensesForUser(uid);
+      }
+    }
+
+    _expenses = userExpenses;
   }
 
   // ---------------------------------------------------------------------------
@@ -82,10 +118,12 @@ class AppState extends ChangeNotifier {
     required String email,
     required String password,
   }) async {
-    _currentUser = await AuthService.instance.signIn(
+    final user = await AuthService.instance.signIn(
       email: email,
       password: password,
     );
+    _currentUser = user;
+    await _loadUserSessionData(user);
     notifyListeners();
   }
 
@@ -94,64 +132,90 @@ class AppState extends ChangeNotifier {
     required String email,
     required String password,
   }) async {
-    _currentUser = await AuthService.instance.signUp(
+    final user = await AuthService.instance.signUp(
       fullName: fullName,
       email: email,
       password: password,
     );
+    _currentUser = user;
+    await _loadUserSessionData(user);
     notifyListeners();
   }
 
   Future<void> logout() async {
     await AuthService.instance.signOut();
     _currentUser = null;
+    _expenses = [];
+    _budget = const BudgetSettings();
+    _reminders = const ReminderSettings();
     notifyListeners();
   }
 
   // ---------------------------------------------------------------------------
-  // EXPENSE CRUD + BUDGET CHECKS
+  // EXPENSE CRUD + BUDGET CHECKS (Scoped strictly to _currentUser.uid)
   // ---------------------------------------------------------------------------
 
   Future<void> refreshExpenses() async {
-    _expenses = await DatabaseHelper.instance.getAllExpenses();
+    final uid = _currentUser?.uid;
+    if (uid == null) {
+      _expenses = [];
+      notifyListeners();
+      return;
+    }
+    _expenses = await DatabaseHelper.instance.getExpensesForUser(uid);
     notifyListeners();
   }
 
-  /// Adds an expense and returns an optional alert message if the monthly
-  /// budget threshold or limit was crossed.
+  /// Adds an expense for the active user and returns an optional alert message
+  /// if the monthly budget threshold or limit was crossed.
   Future<String?> addExpense(Expense expense) async {
+    final uid = _currentUser?.uid;
+    if (uid == null) return null;
+
     final previousPercent = monthlyBudgetPercent;
-    await DatabaseHelper.instance.insertExpense(expense);
-    _expenses = await DatabaseHelper.instance.getAllExpenses();
+    await DatabaseHelper.instance.insertExpense(expense, userId: uid);
+    _expenses = await DatabaseHelper.instance.getExpensesForUser(uid);
     notifyListeners();
 
     return _checkAndTriggerBudgetAlert(previousPercent);
   }
 
   Future<String?> updateExpense(Expense expense) async {
+    final uid = _currentUser?.uid;
+    if (uid == null) return null;
+
     final previousPercent = monthlyBudgetPercent;
-    await DatabaseHelper.instance.updateExpense(expense);
-    _expenses = await DatabaseHelper.instance.getAllExpenses();
+    await DatabaseHelper.instance.updateExpense(expense, userId: uid);
+    _expenses = await DatabaseHelper.instance.getExpensesForUser(uid);
     notifyListeners();
 
     return _checkAndTriggerBudgetAlert(previousPercent);
   }
 
   Future<void> deleteExpense(int id) async {
-    await DatabaseHelper.instance.deleteExpense(id);
-    _expenses = await DatabaseHelper.instance.getAllExpenses();
+    final uid = _currentUser?.uid;
+    if (uid == null) return;
+
+    await DatabaseHelper.instance.deleteExpense(id, userId: uid);
+    _expenses = await DatabaseHelper.instance.getExpensesForUser(uid);
     notifyListeners();
   }
 
   Future<void> resetSampleData() async {
-    await DatabaseHelper.instance.clearAllExpenses();
-    await DatabaseHelper.instance.seedSampleExpenses();
-    _expenses = await DatabaseHelper.instance.getAllExpenses();
+    final uid = _currentUser?.uid;
+    if (uid == null) return;
+
+    await DatabaseHelper.instance.clearExpensesForUser(uid);
+    await DatabaseHelper.instance.seedSampleExpenses(userId: uid);
+    _expenses = await DatabaseHelper.instance.getExpensesForUser(uid);
     notifyListeners();
   }
 
   Future<void> clearAllExpenses() async {
-    await DatabaseHelper.instance.clearAllExpenses();
+    final uid = _currentUser?.uid;
+    if (uid == null) return;
+
+    await DatabaseHelper.instance.clearExpensesForUser(uid);
     _expenses = [];
     notifyListeners();
   }
@@ -163,19 +227,23 @@ class AppState extends ChangeNotifier {
 
     final currentPercent = monthlyBudgetPercent;
     if (_budget.warnOverLimit && currentPercent >= 100 && previousPercent < 100) {
-      await NotificationService.instance.showBudgetAlert(
-        percentUsed: currentPercent,
-        exceeded: true,
-      );
+      if (!skipNotificationsForTesting) {
+        await NotificationService.instance.showBudgetAlert(
+          percentUsed: currentPercent,
+          exceeded: true,
+        );
+      }
       return 'Heads up! You have passed 100% of your monthly budget.';
     }
 
     if (currentPercent >= _budget.alertThresholdPercent &&
         previousPercent < _budget.alertThresholdPercent) {
-      await NotificationService.instance.showBudgetAlert(
-        percentUsed: currentPercent,
-        exceeded: false,
-      );
+      if (!skipNotificationsForTesting) {
+        await NotificationService.instance.showBudgetAlert(
+          percentUsed: currentPercent,
+          exceeded: false,
+        );
+      }
       return 'Budget alert: You have used $currentPercent% of your monthly budget.';
     }
 
@@ -183,32 +251,58 @@ class AppState extends ChangeNotifier {
   }
 
   // ---------------------------------------------------------------------------
-  // SETTINGS PERSISTENCE
+  // PER-USER SETTINGS PERSISTENCE
   // ---------------------------------------------------------------------------
 
   Future<void> saveBudgetSettings(BudgetSettings updated) async {
     _budget = updated;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setDouble(_prefBudget, updated.monthlyBudget);
-    await prefs.setInt(_prefAlertThreshold, updated.alertThresholdPercent);
-    await prefs.setBool(_prefWarnOver, updated.warnOverLimit);
-    await prefs.setBool(_prefShowProgress, updated.showProgressOnHome);
+    final uid = _currentUser?.uid;
+    if (uid != null) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setDouble(_userKey(_prefBudget, uid), updated.monthlyBudget);
+      await prefs.setInt(
+        _userKey(_prefAlertThreshold, uid),
+        updated.alertThresholdPercent,
+      );
+      await prefs.setBool(_userKey(_prefWarnOver, uid), updated.warnOverLimit);
+      await prefs.setBool(
+        _userKey(_prefShowProgress, uid),
+        updated.showProgressOnHome,
+      );
+    }
     notifyListeners();
   }
 
   Future<void> saveReminderSettings(ReminderSettings updated) async {
     _reminders = updated;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(_prefDailyEnabled, updated.dailyReminderEnabled);
-    await prefs.setInt(_prefReminderHour, updated.reminderHour);
-    await prefs.setInt(_prefReminderMinute, updated.reminderMinute);
-    await prefs.setBool(_prefBudgetAlertEnabled, updated.budgetAlertEnabled);
+    final uid = _currentUser?.uid;
+    if (uid != null) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(
+        _userKey(_prefDailyEnabled, uid),
+        updated.dailyReminderEnabled,
+      );
+      await prefs.setInt(
+        _userKey(_prefReminderHour, uid),
+        updated.reminderHour,
+      );
+      await prefs.setInt(
+        _userKey(_prefReminderMinute, uid),
+        updated.reminderMinute,
+      );
+      await prefs.setBool(
+        _userKey(_prefBudgetAlertEnabled, uid),
+        updated.budgetAlertEnabled,
+      );
+    }
 
-    await NotificationService.instance.scheduleDailyReminder(
-      enabled: updated.dailyReminderEnabled,
-      hour: updated.reminderHour,
-      minute: updated.reminderMinute,
-    );
+    if (!skipNotificationsForTesting) {
+      await NotificationService.instance.scheduleDailyReminder(
+        enabled: updated.dailyReminderEnabled,
+        hour: updated.reminderHour,
+        minute: updated.reminderMinute,
+      );
+    }
     notifyListeners();
   }
 

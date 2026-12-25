@@ -28,6 +28,7 @@ enum ExpenseCategory {
 /// Core data model stored in the local `sqflite` database.
 class Expense {
   final int? id;
+  final String? userId;
   final String title;
   final double amount;
   final ExpenseCategory category;
@@ -39,6 +40,7 @@ class Expense {
 
   const Expense({
     this.id,
+    this.userId,
     required this.title,
     required this.amount,
     required this.category,
@@ -51,6 +53,7 @@ class Expense {
 
   Expense copyWith({
     int? id,
+    String? userId,
     String? title,
     double? amount,
     ExpenseCategory? category,
@@ -64,6 +67,7 @@ class Expense {
   }) {
     return Expense(
       id: id ?? this.id,
+      userId: userId ?? this.userId,
       title: title ?? this.title,
       amount: amount ?? this.amount,
       category: category ?? this.category,
@@ -79,6 +83,7 @@ class Expense {
   Map<String, Object?> toMap() {
     return {
       if (id != null) 'id': id,
+      if (userId != null) 'user_id': userId,
       'title': title,
       'amount': amount,
       'category': category.name,
@@ -94,6 +99,7 @@ class Expense {
   factory Expense.fromMap(Map<String, Object?> map) {
     return Expense(
       id: map['id'] as int?,
+      userId: map['user_id'] as String?,
       title: (map['title'] as String?) ?? '',
       amount: (map['amount'] as num?)?.toDouble() ?? 0.0,
       category: ExpenseCategory.fromName((map['category'] as String?) ?? 'food'),

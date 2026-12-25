@@ -58,7 +58,10 @@ class SmartExpenseTrackerApp extends StatelessWidget {
                   ),
                 )
               : (appState.isLoggedIn
-                  ? MainShell(appState: appState)
+                  ? MainShell(
+                      key: ValueKey(appState.currentUser?.uid),
+                      appState: appState,
+                    )
                   : LoginScreen(appState: appState)),
         );
       },

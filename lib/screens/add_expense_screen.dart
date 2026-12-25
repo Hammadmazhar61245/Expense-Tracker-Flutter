@@ -231,6 +231,7 @@ class _AddExpenseScreenState extends State<AddExpenseScreen> {
 
     final expense = Expense(
       id: widget.existingExpense?.id,
+      userId: widget.existingExpense?.userId,
       title: title,
       amount: _numericAmount,
       category: _selectedCategory,
