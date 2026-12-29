@@ -7,6 +7,7 @@ gradle-wrapper.jar
 GeneratedPluginRegistrant.java
 .cxx/
 /testing
+/testing part 2 
 
 # Remember to never publicly share your keystore.
 # See https://flutter.dev/to/reference-keystore
