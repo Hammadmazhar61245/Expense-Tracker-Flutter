@@ -1,4 +1,5 @@
 gradle-wrapper.jar
+/removing the .env from the .gitignore
 /.gradle
 /captures/
 /gradlew
